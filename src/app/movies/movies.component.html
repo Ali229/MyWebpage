@@ -51,6 +51,11 @@
         @if (ts.searchResultsLoading) {
           <app-page-loader [minHeight]="'320px'" [spinnerSize]="'4.25rem'"></app-page-loader>
         } @else {
+          @if (ts.searchResultsCorrectedQuery && (ts.searchMovieResults.length > 0 || ts.searchTvResults.length > 0)) {
+            <p class="search-results-corrected">
+              No exact match for "{{ ts.searchResultsQuery }}". Showing closest matches.
+            </p>
+          }
           @if (activeSearchResults.length > 0) {
             <div class="search-results-list">
               @for (result of activeSearchResults; track trackSearchResult($index, result)) {

@@ -5,6 +5,13 @@ import {BehaviorSubject, Subscription} from 'rxjs';
 import {take} from 'rxjs/operators';
 import languagesData from '../../assets/languages.json';
 import {apiConfig} from '../config/api.config';
+import {
+    bestSimilarity,
+    buildFallbackQueries,
+    GOOD_MATCH_SIMILARITY,
+    rankResults,
+    WEAK_MATCH_SIMILARITY
+} from './search-fallback';
 
 interface Language {
     'iso_639_1': string;
@@ -66,6 +73,8 @@ export class TitleService {
     searchResultsActive = false;
     searchResultsError = false;
     searchResultsQuery = '';
+    /** Rewritten query that produced the results, when the original found nothing useful. */
+    searchResultsCorrectedQuery = '';
     searchResultsType: 'movie' | 'tv' = 'movie';
     searchMovieResults: SearchResultItem[] = [];
     searchTvResults: SearchResultItem[] = [];
@@ -87,6 +96,7 @@ export class TitleService {
     currentSearchSubscription: Subscription;
     private scrollRequestVersion = 0;
     private handledScrollRequestVersion = 0;
+    private searchRequestVersion = 0;
 
     async multiSearch() {
         const query = typeof this.title === 'string' ? this.title.trim() : '';
@@ -97,10 +107,12 @@ export class TitleService {
             return;
         }
 
+        const requestVersion = ++this.searchRequestVersion;
         this.loading = false;
         this.error = false;
         this.errorTitle = '';
         this.searchResultsQuery = query;
+        this.searchResultsCorrectedQuery = '';
         this.searchResultsActive = true;
         this.searchResultsLoading = true;
         this.searchResultsError = false;
@@ -111,9 +123,28 @@ export class TitleService {
             this.fetchTopSearchResultType(query)
         ]);
 
-        this.searchMovieResults = movieResults.status === 'fulfilled' ? movieResults.value : [];
-        this.searchTvResults = tvResults.status === 'fulfilled' ? tvResults.value : [];
-        const rankedType = topTypeResult.status === 'fulfilled' ? topTypeResult.value : null;
+        let movies = movieResults.status === 'fulfilled' ? movieResults.value : [];
+        let shows = tvResults.status === 'fulfilled' ? tvResults.value : [];
+        let rankedType = topTypeResult.status === 'fulfilled' ? topTypeResult.value : null;
+
+        // The loader stays up until every fallback has finished, so "no results"
+        // only shows when nothing was found at all.
+        if (this.needsFallbackSearch(query, movies, shows)) {
+            const fallback = await this.fetchFallbackSearchResults(query, movies, shows);
+            if (fallback.correctedQuery) {
+                movies = fallback.movies;
+                shows = fallback.shows;
+                rankedType = fallback.topType;
+                this.searchResultsCorrectedQuery = fallback.correctedQuery;
+            }
+        }
+
+        if (requestVersion !== this.searchRequestVersion) {
+            return;
+        }
+
+        this.searchMovieResults = movies;
+        this.searchTvResults = shows;
         this.searchResultsType = this.resolveDefaultSearchType(
             this.searchMovieResults,
             this.searchTvResults,
@@ -121,6 +152,84 @@ export class TitleService {
         );
         this.searchResultsError = this.searchMovieResults.length === 0 && this.searchTvResults.length === 0;
         this.searchResultsLoading = false;
+    }
+
+    private needsFallbackSearch(query: string, movies: SearchResultItem[], shows: SearchResultItem[]): boolean {
+        const all = [...movies, ...shows];
+        if (all.length === 0) {
+            return true;
+        }
+        return all.length < 3 && bestSimilarity(query, all) < WEAK_MATCH_SIMILARITY;
+    }
+
+    private async fetchFallbackSearchResults(
+        query: string,
+        primaryMovies: SearchResultItem[],
+        primaryShows: SearchResultItem[]
+    ): Promise<{
+        movies: SearchResultItem[];
+        shows: SearchResultItem[];
+        topType: 'movie' | 'tv' | null;
+        correctedQuery: string;
+    }> {
+        const collected = new Map<string, SearchResultItem>();
+        [...primaryMovies, ...primaryShows].forEach(item => collected.set(`${item.media_type}:${item.id}`, item));
+
+        let correctedQuery = '';
+        let correctedSimilarity = -1;
+
+        for (const candidate of buildFallbackQueries(query)) {
+            const results = await this.fetchMultiSearchResults(candidate);
+            if (results.length === 0) {
+                continue;
+            }
+            results.forEach(item => {
+                const key = `${item.media_type}:${item.id}`;
+                if (!collected.has(key)) {
+                    collected.set(key, item);
+                }
+            });
+
+            const similarity = bestSimilarity(query, results);
+            if (similarity > correctedSimilarity) {
+                correctedSimilarity = similarity;
+                correctedQuery = candidate;
+            }
+            if (similarity >= GOOD_MATCH_SIMILARITY) {
+                break;
+            }
+        }
+
+        const ranked = rankResults(query, Array.from(collected.values()));
+        return {
+            movies: ranked.filter(item => item.media_type === 'movie').slice(0, 10),
+            shows: ranked.filter(item => item.media_type === 'tv').slice(0, 10),
+            topType: ranked[0]?.media_type ?? null,
+            correctedQuery
+        };
+    }
+
+    private async fetchMultiSearchResults(query: string): Promise<SearchResultItem[]> {
+        const searchUrl = this.buildTmdbUrl('/search/multi', {
+            query,
+            include_adult: 'false',
+            language: 'en-US',
+            page: '1'
+        });
+
+        try {
+            const response: any = await this.http.get(searchUrl).pipe(take(1)).toPromise();
+            const results = Array.isArray(response?.results) ? response.results : [];
+            return results
+                .filter(item =>
+                    item &&
+                    Number.isInteger(item.id) &&
+                    (item.media_type === 'movie' || item.media_type === 'tv')
+                )
+                .map(item => this.mapSearchResult(item, item.media_type));
+        } catch {
+            return [];
+        }
     }
 
     search(id: number, type: 'movie' | 'tv') {
@@ -250,10 +359,12 @@ export class TitleService {
     }
 
     clearSearchResults() {
+        this.searchRequestVersion++;
         this.searchResultsLoading = false;
         this.searchResultsActive = false;
         this.searchResultsError = false;
         this.searchResultsQuery = '';
+        this.searchResultsCorrectedQuery = '';
         this.searchResultsType = 'movie';
         this.searchMovieResults = [];
         this.searchTvResults = [];
