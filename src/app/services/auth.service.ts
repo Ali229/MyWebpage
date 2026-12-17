@@ -1,7 +1,7 @@
 import {Injectable} from '@angular/core';
 import {BehaviorSubject} from 'rxjs';
 import {ToastrService} from 'ngx-toastr';
-import {GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut} from 'firebase/auth';
+import {GoogleAuthProvider, onAuthStateChanged, signInWithPopup, signOut, updateProfile} from 'firebase/auth';
 import {collection, deleteDoc, doc, getDoc, getDocs, orderBy, query, setDoc, updateDoc} from 'firebase/firestore';
 import {User} from '../models/user.model';
 import {Title} from '../models/title.model';
@@ -55,8 +55,9 @@ export class AuthService {
                     displayName: user.displayName || '',
                     email: user.email || '',
                     myCustomData: '',
-                    photoURL: user.photoURL || ''
+                    photoURL: this.resolvePhotoURL(user)
                 };
+                this.syncPhotoURL(user);
                 this.getWatchlist();
                 this.getLovelist();
                 Promise.all([
@@ -101,12 +102,33 @@ export class AuthService {
         return credential;
     }
 
+    // Firebase only sets user.photoURL when the account is first linked, so it can
+    // point at an old Google photo URL that no longer loads. The provider data is
+    // refreshed on every sign-in, so prefer it.
+    private resolvePhotoURL(user): string {
+        const providerPhoto = user.providerData?.find(p => p.providerId === 'google.com' && p.photoURL)?.photoURL;
+        return providerPhoto || user.photoURL || '';
+    }
+
+    private async syncPhotoURL(user) {
+        const photoURL = this.resolvePhotoURL(user);
+        if (!photoURL || photoURL === user.photoURL) {
+            return;
+        }
+        try {
+            await updateProfile(user, {photoURL});
+            await setDoc(doc(firestore, 'users', user.uid), {photoURL}, {merge: true});
+        } catch (e) {
+            console.warn('Could not refresh profile photo', e);
+        }
+    }
+
     private updateUserData(user) {
         const data = {
             uid: user.uid,
             email: user.email,
             displayName: user.displayName,
-            photoURL: user.photoURL
+            photoURL: this.resolvePhotoURL(user) || null
         };
         return setDoc(doc(firestore, 'users', user.uid), data, {merge: true});
     }
