@@ -4,7 +4,7 @@
       <summary [attr.aria-label]="displayName + ' menu'" class="profile-toggle">
         <span class="avatar-shell">
           @if (auth.user.photoURL && !showIcon) {
-            <img (error)="onImageError()" [src]="auth.user.photoURL" [alt]="displayName + ' avatar'" class="avatar-image">
+            <img (error)="onImageError()" referrerpolicy="no-referrer" [src]="auth.user.photoURL" [alt]="displayName + ' avatar'" class="avatar-image">
           } @else {
             <span class="avatar-fallback">{{ avatarInitial }}</span>
           }
